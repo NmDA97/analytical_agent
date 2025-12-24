@@ -1,0 +1,6 @@
+mysql-connector-python
+sentence-transformers
+ollama
+python-dotenv
+torch
+numpy
