@@ -46,7 +46,70 @@ class AnalyticalAgent:
         
         return self.widgets[best_match_idx], best_score
 
-    def fetch_data(self, widget):
+
+    def extract_time_filter(self, user_query, date_column):
+        """Uses Regex + LLM to extract a SQL time filter."""
+        if not date_column:
+             return "1=1"
+        
+        q = user_query.lower()
+        import re
+
+        # Regex Strategy for High Precision
+        # 1. "Last N days"
+        match = re.search(r'last\s+(\d+)\s+days?', q)
+        if match:
+            days = match.group(1)
+            return f"{date_column} >= NOW() - INTERVAL {days} DAY"
+            
+        # 2. "Yesterday"
+        if 'yesterday' in q:
+            return f"{date_column} >= DATE_SUB(CURDATE(), INTERVAL 1 DAY) AND {date_column} < CURDATE()"
+            
+        # 3. "In YYYY"
+        match = re.search(r'in\s+(\d{4})', q)
+        if match:
+            year = match.group(1)
+            return f"YEAR({date_column}) = {year}"
+
+        # 4. "Show all" / "All time"
+        if 'all time' in q or 'show all' in q or 'everything' in q:
+            return "1=1"
+
+        # Fallback to LLM for complex queries
+        prompt = f'''
+        ### INSTRUCTIONS
+        Convert the time request to a MySQL WHERE clause for column `{date_column}`.
+        Output ONLY the SQL snippet. No code blocks.
+        
+        ### EXAMPLES
+        Request: "last 3 weeks"
+        SQL: {date_column} >= NOW() - INTERVAL 3 WEEK
+        
+        Request: "since Monday"
+        SQL: {date_column} >= STR_TO_DATE('Monday', '%W')
+        
+        ### TASK
+        Request: "{user_query}"
+        SQL: 
+        '''
+        
+        try:
+            response = ollama.chat(model='llama3.2', messages=[
+                {'role': 'user', 'content': prompt}
+            ])
+            sql_condition = response['message']['content'].strip()
+            sql_condition = sql_condition.replace("```sql", "").replace("```", "").strip()
+            
+            if "SQL:" in sql_condition:
+                sql_condition = sql_condition.split("SQL:")[-1].strip()
+                
+            return sql_condition
+        except Exception as e:
+            print(f"Error extracting time filter: {e}")
+            return "1=1"
+
+    def fetch_data(self, widget, user_query):
         """Executes the widget's SQL."""
         sql = widget.get('raw_sql')
         if not sql:
@@ -54,9 +117,12 @@ class AnalyticalAgent:
             return None, "No raw SQL available for this widget."
 
         # HANDLE PLACEHOLDERS
-        # Replacing 'APPLY_TIME_FILTER' with '1=1' to show all data (or a generous default)
-        # In production, we'd extract dates from the user query.
-        sql = sql.replace("APPLY_TIME_FILTER", "1=1")
+        # Dynamic Time Filtering
+        date_column = widget.get('date_column')
+        time_filter = self.extract_time_filter(user_query, date_column)
+        print(f"Applied Time Filter: {time_filter}")
+        
+        sql = sql.replace("APPLY_TIME_FILTER", time_filter)
         
         # Limit to 10 rows to prevent context overflow in LLM
         if "LIMIT" not in sql.upper():
@@ -113,7 +179,7 @@ Task: Answer the user's question naturally using the data provided.
         print(f"Matched Widget: {widget['title']} (Score: {score:.2f})")
         
         # 2. Fetch Data
-        data, error = self.fetch_data(widget)
+        data, error = self.fetch_data(widget, user_query)
         if error:
             print(f"Data Error: {error}")
             return "I found the right report, but had trouble getting the data."
